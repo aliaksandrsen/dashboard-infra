@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars (gitignored) and fill in your OCI OCIDs.
+# Requires ~/.oci/config configured via `oci setup config`.
+
+oci_config_profile   = "DEFAULT"
+compartment_ocid     = "ocid1.tenancy.oc1..replace_me"
+region               = "eu-frankfurt-1"
+availability_domain  = "XXXX:EU-FRANKFURT-1-AD-2"
+ssh_public_key_path  = "~/.ssh/id_ecdsa.pub"
+ssh_private_key_path = "~/.ssh/id_ecdsa"
+instance_shape       = "VM.Standard.E2.1.Micro"
+project_name         = "dashboard"
+# In production, restrict to your IP/32: "X.X.X.X/32"
+allowed_ssh_cidr     = "0.0.0.0/0"

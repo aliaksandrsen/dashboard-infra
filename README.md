@@ -2,7 +2,7 @@
 
 > **Language:** **English** | [Русский](README.ru.md)
 
-Portable Infrastructure as Code (IaC) for the **Dashboard** project (`dashboard-web` + `dashboard-server`) running on a **2-node k3s cluster**, using an external **Neon PostgreSQL** database, an in-cluster **Valkey** cache, and **Traefik Ingress**.
+Portable Infrastructure as Code (IaC) for the **Dashboard** project (`dashboard-web` + `dashboard-server`) running on a **2-node k3s cluster** on **Oracle Cloud Infrastructure (OCI) Always Free**, using an external **Neon PostgreSQL** database, an in-cluster **Valkey** cache, and **Traefik Ingress**.
 
 ---
 
@@ -15,10 +15,11 @@ User
   │
   ▼
 Cloudflare (DNS + SSL + WAF + Edge Static Caching)
-  │ (Firewall port 443 open ONLY to Cloudflare IPs)
+  │ (OCI Security List port 443 open ONLY to Cloudflare IPs)
   ▼
 ┌─────────────────────────── k3s (2 nodes) ──────────────────────────┐
-│  Traefik Ingress (built into k3s, TLS: Cloudflare Origin Cert)     │
+│  k3s-server-1 (control-plane + Traefik Ingress)                    │
+│  k3s-agent-1  (worker: dashboard-server, dashboard-web, valkey)    │
 │    ├── dashboard.example.com     ──► dashboard-web (nginx, 2 pods) │
 │    └── api.dashboard.example.com ──► dashboard-server (NestJS)     │
 │                                          ├──► valkey (in-cluster)  │
@@ -37,8 +38,8 @@ User ──► [ports 80/443 open to all] ──► Traefik Ingress (TLS: Let's 
 ```text
 dashboard-infra/
 ├── terraform/
-│   └── digitalocean/     # Layer 1: 2 VPS nodes, VPC 10.10.0.0/24, Firewall, auto-generated inventory.ini
-├── ansible/              # Layer 2: Debian setup + k3s server/agent install + kubeconfig fetch
+│   └── oracle/           # Layer 1: OCI VCN 10.0.0.0/24, Security List, 2 VMs, auto-generated inventory.ini
+├── ansible/              # Layer 2: Ubuntu setup (swap + iptables) + k3s server/agent + kubeconfig fetch
 ├── k8s/                  # Layer 3: Kubernetes Kustomize manifests
 │   ├── base/             #   shared resources (dashboard-server, dashboard-web, valkey, ConfigMap)
 │   └── overlays/
@@ -46,6 +47,23 @@ dashboard-infra/
 │       └── prod/         #   production (ghcr.io images + dashboard-prod Ingress with TLS)
 └── scripts/              # local-up.sh and local-down.sh for quick local startup
 ```
+
+### Where Real IPs & Secrets Live (Never Committed to Git)
+
+All sensitive or environment-specific files are excluded via [`.gitignore`](.gitignore):
+- `ansible/inventory.ini` — real public/private IPs and SSH key path (`ansible_user=ubuntu`).
+- `terraform/oracle/terraform.tfvars` and `*.tfstate*` — OCI compartment/tenancy OCIDs and state.
+- `kubeconfig.yaml` — cluster admin credentials fetched by Ansible.
+- `origin.pem`, `origin.key`, `k8s/**/secret.yaml`, `k8s/**/origin-tls-secret.yaml` — TLS keys and database secrets.
+
+---
+
+## Running `k3s` on 1 GB RAM Nodes (`VM.Standard.E2.1.Micro`)
+
+When `k3s_low_memory=true` (enabled by default in `ansible/inventory.example.ini` and automatically set by Terraform for `VM.Standard.E2.1.Micro`):
+- Ansible configures a **2 GB `/swapfile`** on both nodes and opens required ports in Oracle Ubuntu's default `iptables` (`INPUT` / `FORWARD`).
+- `k3s-server-1` disables non-essential storage/metrics addons (`--disable=local-storage --disable=metrics-server`) and sets a control-plane taint (`node-role.kubernetes.io/control-plane=true:NoSchedule`), keeping `k3s` + Traefik isolated on node 1 while `dashboard-server`, `dashboard-web`, and `valkey` run on `k3s-agent-1`.
+- For larger nodes (e.g. ARM `VM.Standard.A1.Flex` with 6–12 GB RAM), set `k3s_low_memory=false` in `ansible/inventory.ini` to keep `metrics-server`, `local-storage`, and multi-node pod scheduling enabled.
 
 ---
 
@@ -62,9 +80,9 @@ Recommended Neon project settings (`<your-neon-project-id>`, Postgres 18):
 - `GET /health/ready` — performs a real `pingCheck` against **Neon PostgreSQL** and **Valkey**.
 - `GET /health/live` — returns `{ status: "ok" }` from memory **without touching the database**.
 
-In a standard Kubernetes setup, `readinessProbe` hits `/health/ready` every 10 seconds. With Neon Free Tier that causes a problem: every 10 seconds the 5-minute idle timer resets, **the database never goes to sleep**, and it burns all 400 hours in ~16.6 days even with zero user traffic.
+In a standard Kubernetes setup, `readinessProbe` hits `/health/ready` every 10 seconds. With Neon Free Tier that resets the 5-minute idle timer continuously, **preventing the database from ever sleeping** and burning all 400 hours in ~16.6 days even with zero traffic.
 
-To avoid this, [`k8s/base/dashboard-server.yaml`](k8s/base/dashboard-server.yaml) uses the following probe split:
+To avoid this, [`k8s/base/dashboard-server.yaml`](k8s/base/dashboard-server.yaml) splits the probes:
 
 | Probe | Endpoint | Behavior | Purpose |
 |---|---|---|---|
@@ -76,7 +94,7 @@ To avoid this, [`k8s/base/dashboard-server.yaml`](k8s/base/dashboard-server.yaml
 
 Neon provides two connection strings:
 - **`DATABASE_URL`** (with `-pooler` suffix, routed through PgBouncer in `transaction` mode) — used by the main `dashboard-server` container for normal HTTP traffic.
-- **`DATABASE_URL_UNPOOLED`** (direct connection, without `-pooler`) — used only by the `prisma-migrate` `initContainer` to safely run `prisma migrate deploy` (since Prisma Migrate relies on session locks and prepared statements).
+- **`DATABASE_URL_UNPOOLED`** (direct connection, without `-pooler`) — used only by the `prisma-migrate` `initContainer` to safely run `prisma migrate deploy`.
 
 ---
 
@@ -84,8 +102,6 @@ Neon provides two connection strings:
 
 Currently `replicas: 1` in [`k8s/base/dashboard-server.yaml`](k8s/base/dashboard-server.yaml).
 `dashboard-server` runs an embedded `@nestjs/schedule` cron job (`STRIPE_SYNC_CRON`, daily at `00:05 America/New_York` by default). Increasing `replicas > 1` will execute that job simultaneously on every replica. Before scaling the API to 2+ replicas, either add a distributed lock via Valkey or extract the sync task into a Kubernetes `CronJob`.
-
-*(Meanwhile, `dashboard-web` already runs with `replicas: 2` and `podAntiAffinity`, spreading across both cluster nodes.)*
 
 ---
 
@@ -97,22 +113,10 @@ Prerequisites: `docker`, `kubectl`, `k3d`, and a populated `../dashboard-server/
 ./scripts/local-up.sh
 ```
 
-The script will:
-1. Create a 2-node `k3d` cluster named `dashboard` (`1 server + 1 agent`) exposing port `8080`.
-2. Build `dashboard-server:local` and `dashboard-web:local` (`VITE_API_URL=http://api.localhost:8080`).
-3. Import both images into `k3d`.
-4. Safely create `dashboard-server-secret` from `../dashboard-server/.env` (without printing secret values).
-5. Apply `kubectl apply -k k8s/overlays/local` and wait for all deployments to roll out.
-
 Verification:
 - Frontend in browser: `http://localhost:8080`
 - API live: `http://api.localhost:8080/health/live`
 - API ready: `http://api.localhost:8080/health/ready`
-- Cluster status:
-  ```bash
-  kubectl get nodes
-  kubectl get pods -n dashboard -o wide
-  ```
 
 Tear down the local cluster:
 ```bash
@@ -123,42 +127,43 @@ Tear down the local cluster:
 
 ## Rehearsing Ansible on Local Ubuntu VMs (`Multipass`) — Optional
 
-If you want to rehearse **Ansible** against clean Ubuntu servers before provisioning cloud VPS instances (instead of VirtualBox, which performs poorly on Apple Silicon):
-
 ```bash
 brew install --cask multipass
 multipass launch 24.04 --name k3s-node-1 --cpus 2 --memory 2G --disk 15G
 multipass launch 24.04 --name k3s-node-2 --cpus 2 --memory 2G --disk 15G
 multipass list   # check local IPs
 ```
-Add your public SSH key to `~/.ssh/authorized_keys` inside both VMs, copy `ansible/inventory.example.ini` to `ansible/inventory.ini` with those IPs and `ansible_user=ubuntu`, then run:
+Inject your public SSH key into `~/.ssh/authorized_keys` inside both VMs, copy `ansible/inventory.example.ini` to `ansible/inventory.ini` with those IPs and `ansible_user=ubuntu`, then run `ansible-playbook -i inventory.ini site.yml`.
+
+---
+
+## Oracle Cloud Deployment & Re-provisioning
+
+### 1. Layer 1 — Provision VCN, Security List & 2 VMs (`Terraform` or Manual Console)
+
+**Via Terraform (requires `~/.oci/config`):**
+```bash
+cd terraform/oracle
+cp terraform.tfvars.example terraform.tfvars
+# Fill in compartment_ocid, availability_domain, and SSH key paths
+terraform init
+terraform apply
+```
+Terraform automatically writes `ansible/inventory.ini` with both nodes' public and private IPs.
+
+**Or if you created the 2 instances manually in the Oracle Cloud Console:**
+1. Copy `ansible/inventory.example.ini` to `ansible/inventory.ini` and fill in your two nodes' public/private IPs and SSH key.
+2. In Oracle Cloud Console (`Networking → Virtual Cloud Networks → <your-vcn> → Security Lists → Default Security List`), add these **Ingress Rules**:
+   - `Source CIDR: 10.0.0.0/24`, `IP Protocol: All Protocols` (intra-VCN node traffic)
+   - `Source CIDR: 0.0.0.0/0` (or `YOUR_IP/32`), `IP Protocol: TCP`, `Port: 6443` (`kubectl` API)
+   - `Source CIDR: 0.0.0.0/0` (or Cloudflare IPs), `IP Protocol: TCP`, `Port: 443` (Traefik HTTPS)
+
+### 2. Layer 2 — Install `k3s` on Both Nodes (`Ansible`)
 ```bash
 cd ansible
 ansible-playbook -i inventory.ini site.yml
 ```
-
----
-
-## Cloud Deployment & Fast DigitalOcean Account Migration
-
-Re-deploying from scratch onto a new DigitalOcean account (or fresh cluster) takes 5–10 minutes:
-
-### 1. Layer 1 — Provision 2 VPS Nodes, VPC, and Firewall (`Terraform`)
-```bash
-cd terraform/digitalocean
-cp terraform.tfvars.example terraform.tfvars
-# Put your new do_token in terraform.tfvars (or export TF_VAR_do_token="...")
-terraform init
-terraform apply
-```
-Terraform automatically generates `ansible/inventory.ini` with the public and private IPs of both droplets.
-
-### 2. Layer 2 — Install `k3s` on Both Nodes (`Ansible`)
-```bash
-cd ../../ansible
-ansible-playbook -i inventory.ini site.yml
-```
-Ansible installs `k3s server` (with built-in Traefik Ingress), joins `k3s agent` over the private VPC `10.10.0.0/24`, and downloads `kubeconfig.yaml` to the root of `dashboard-infra`.
+Ansible configures swap, updates `iptables` on Oracle Ubuntu, installs `k3s server` + `k3s agent`, and downloads `kubeconfig.yaml` to the root of `dashboard-infra`.
 
 Verify:
 ```bash
@@ -168,10 +173,10 @@ kubectl get nodes
 
 ### 3. Layer 3 — Deploy the Application (Option 1: Cloudflare Proxy + Origin Certificate)
 
-1. Update the domain placeholders `dashboard.example.com` / `api.dashboard.example.com` (and `ghcr.io/...` images if needed) in `k8s/overlays/prod/ingress.yaml` and `k8s/overlays/prod/kustomization.yaml`.
+1. Update domain placeholders `dashboard.example.com` / `api.dashboard.example.com` (and `ghcr.io/...` images if needed) in `k8s/overlays/prod/ingress.yaml` and `k8s/overlays/prod/kustomization.yaml`.
 2. In the Cloudflare dashboard (`SSL/TLS → Origin Server`), generate a **15-year Origin Certificate** and save it locally as `origin.pem` and `origin.key` (`*.pem` and `*.key` are ignored in `.gitignore`).
 3. Set Cloudflare **`SSL/TLS → Overview → Full (Strict)`**.
-4. In Cloudflare DNS, add two proxied `A` records (orange cloud enabled) pointing to the server public IP (`k3s_server_public_ip` from `terraform output`):
+4. In Cloudflare DNS, add two proxied `A` records (orange cloud enabled) pointing to `k3s-server-1` public IP:
    - `dashboard` → `<k3s_server_public_ip>`
    - `api.dashboard` → `<k3s_server_public_ip>`
 5. Create the secrets and apply the production overlay:
@@ -200,8 +205,8 @@ kubectl apply -k k8s/overlays/prod
 
 Use this option if you want zero dependency on Cloudflare Proxy (or if your audience is in regions with restricted Cloudflare connectivity):
 
-1. **Terraform Firewall (`terraform/digitalocean/main.tf`):** open ports `80` (required for Let's Encrypt HTTP-01 challenge) and `443` to `["0.0.0.0/0", "::/0"]` instead of `local.cloudflare_ips`.
-2. **DNS:** point `A` records for `dashboard.example.com` and `api.dashboard.example.com` directly to your server's public IP (DNS-only / gray cloud).
+1. **Firewall (`terraform/oracle/main.tf` / OCI Security List):** open ports `80` (required for Let's Encrypt HTTP-01 challenge) and `443` to `0.0.0.0/0`.
+2. **DNS:** point `A` records for `dashboard.example.com` and `api.dashboard.example.com` directly to `k3s-server-1` public IP (DNS-only / gray cloud).
 3. **Install `cert-manager` in the cluster:**
    ```bash
    kubectl apply -f https://github.com/cert-manager/cert-manager/releases/latest/download/cert-manager.yaml
@@ -224,12 +229,12 @@ Use this option if you want zero dependency on Cloudflare Proxy (or if your audi
                ingressClassName: traefik
    ```
    Apply it: `kubectl apply -f cluster-issuer.yaml`.
-5. **In `k8s/overlays/prod/ingress.yaml`:** uncomment the `cert-manager.io/cluster-issuer: letsencrypt-prod` annotation and skip manually creating `cloudflare-origin-tls` — `cert-manager` will automatically issue and renew the TLS certificate into the configured `secretName`.
+5. **In `k8s/overlays/prod/ingress.yaml`:** uncomment `cert-manager.io/cluster-issuer: letsencrypt-prod` and skip manually creating `cloudflare-origin-tls` — `cert-manager` will issue and renew the TLS certificate automatically.
 
 ---
 
-### Full Cloud Teardown
+### Full Cloud Teardown (if provisioned via Terraform)
 ```bash
-cd terraform/digitalocean
+cd terraform/oracle
 terraform destroy
 ```

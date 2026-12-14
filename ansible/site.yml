@@ -1,14 +1,17 @@
 ---
-- name: Prepare base OS and swap on all nodes
+- name: Prepare Oracle Ubuntu nodes, swap, and iptables
   hosts: all
   become: true
   tasks:
-    - name: Update apt cache and install curl
+    - name: Update apt cache and install required packages
       ansible.builtin.apt:
         name:
           - curl
           - ca-certificates
+          - iptables-persistent
         update_cache: true
+      environment:
+        DEBIAN_FRONTEND: noninteractive
 
     - name: Check if swapfile already exists
       ansible.builtin.stat:
@@ -39,6 +42,29 @@
         line: "/swapfile none swap sw 0 0"
         state: present
 
+    - name: Open k3s, VCN, HTTP, and HTTPS ports in Oracle Ubuntu iptables
+      ansible.builtin.shell: |
+        set -euo pipefail
+        add_input_rule() {
+          if ! iptables -C INPUT "$@" 2>/dev/null; then
+            iptables -I INPUT 1 "$@"
+          fi
+        }
+        add_input_rule -s "{{ vcn_cidr | default('10.0.0.0/24') }}" -j ACCEPT
+        add_input_rule -s 10.42.0.0/16 -j ACCEPT
+        add_input_rule -s 10.43.0.0/16 -j ACCEPT
+        add_input_rule -p tcp --dport 6443 -j ACCEPT
+        add_input_rule -p tcp --dport 443 -j ACCEPT
+        add_input_rule -p tcp --dport 80 -j ACCEPT
+
+        if iptables -C FORWARD -j REJECT --reject-with icmp-host-prohibited 2>/dev/null; then
+          iptables -D FORWARD -j REJECT --reject-with icmp-host-prohibited
+        fi
+
+        netfilter-persistent save
+      args:
+        executable: /bin/bash
+
 - name: Install k3s control-plane server
   hosts: k3s_server
   become: true
@@ -48,10 +74,14 @@
         path: /usr/local/bin/k3s
       register: k3s_bin
 
+    - name: Build k3s server extra arguments for low-memory or standard nodes
+      ansible.builtin.set_fact:
+        k3s_server_extra_args: "{{ '--disable=local-storage --disable=metrics-server --node-taint node-role.kubernetes.io/control-plane=true:NoSchedule' if (k3s_low_memory | default(true) | bool) else '' }}"
+
     - name: Install k3s server (with built-in Traefik Ingress enabled)
       ansible.builtin.shell: |
         set -euo pipefail
-        curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --node-ip={{ private_ip }} --advertise-address={{ private_ip }} --tls-san={{ ansible_host }}" sh -
+        curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --node-ip={{ private_ip }} --advertise-address={{ private_ip }} --tls-san={{ ansible_host }} {{ k3s_server_extra_args }}" sh -
       args:
         executable: /bin/bash
       when: not k3s_bin.stat.exists
@@ -93,7 +123,7 @@
         path: /usr/local/bin/k3s-agent-uninstall.sh
       register: k3s_agent_uninstall
 
-    - name: Install k3s agent and join server over private VPC
+    - name: Install k3s agent and join server over private VCN
       ansible.builtin.shell: |
         set -euo pipefail
         curl -sfL https://get.k3s.io | K3S_URL="https://{{ hostvars[groups['k3s_server'][0]]['private_ip'] }}:6443" K3S_TOKEN="{{ hostvars[groups['k3s_server'][0]]['k3s_token'] }}" INSTALL_K3S_EXEC="agent --node-ip={{ private_ip }}" sh -
