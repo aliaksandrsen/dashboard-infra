@@ -38,7 +38,7 @@ Cloudflare (DNS + SSL + WAF + Edge-кэш статики)
 dashboard-infra/
 ├── terraform/
 │   └── digitalocean/     # Слой 1: 2 VPS, VPC 10.10.0.0/24, Firewall, автогенерация inventory.ini
-├── ansible/              # Слой 2: настройка Ubuntu + установка k3s server/agent + скачивание kubeconfig
+├── ansible/              # Слой 2: настройка Debian + установка k3s server/agent + скачивание kubeconfig
 ├── k8s/                  # Слой 3: Kustomize-манифесты Kubernetes
 │   ├── base/             #   общие ресурсы (dashboard-server, dashboard-web, valkey, ConfigMap)
 │   └── overlays/

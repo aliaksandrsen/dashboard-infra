@@ -38,7 +38,7 @@ User ──► [ports 80/443 open to all] ──► Traefik Ingress (TLS: Let's 
 dashboard-infra/
 ├── terraform/
 │   └── digitalocean/     # Layer 1: 2 VPS nodes, VPC 10.10.0.0/24, Firewall, auto-generated inventory.ini
-├── ansible/              # Layer 2: Ubuntu setup + k3s server/agent install + kubeconfig fetch
+├── ansible/              # Layer 2: Debian setup + k3s server/agent install + kubeconfig fetch
 ├── k8s/                  # Layer 3: Kubernetes Kustomize manifests
 │   ├── base/             #   shared resources (dashboard-server, dashboard-web, valkey, ConfigMap)
 │   └── overlays/

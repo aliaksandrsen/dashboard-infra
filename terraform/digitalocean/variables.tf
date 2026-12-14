@@ -25,7 +25,7 @@ variable "droplet_size" {
 variable "droplet_image" {
   description = "Base OS image for droplets"
   type        = string
-  default     = "ubuntu-24-04-x64"
+  default     = "debian-13-x64"
 }
 
 variable "project_name" {
