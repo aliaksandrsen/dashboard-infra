@@ -1,0 +1,13 @@
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+*.tfvars
+!terraform.tfvars.example
+kubeconfig*.yaml
+ansible/inventory.ini
+k8s/**/secret.yaml
+k8s/**/origin-tls-secret.yaml
+*.pem
+*.key
+.DS_Store

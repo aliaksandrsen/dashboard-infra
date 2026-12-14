@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dashboard-server
+  labels:
+    app: dashboard-server
+spec:
+  # Внимание: при увеличении replicas > 1 встроенный cron STRIPE_SYNC_CRON (@nestjs/schedule)
+  # будет запускаться на каждой реплике одновременно, пока не добавлена распределённая блокировка в Valkey
+  # или задача не вынесена в отдельный Kubernetes CronJob.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dashboard-server
+  template:
+    metadata:
+      labels:
+        app: dashboard-server
+    spec:
+      initContainers:
+        - name: prisma-migrate
+          image: dashboard-server:latest
+          command: ["./node_modules/.bin/prisma", "migrate", "deploy"]
+          env:
+            # Для миграций Prisma используем прямое (unpooled) подключение к Neon без PgBouncer (-pooler).
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: dashboard-server-secret
+                  key: DATABASE_URL_UNPOOLED
+      containers:
+        - name: dashboard-server
+          image: dashboard-server:latest
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: dashboard-server-config
+          env:
+            # Для обычных запросов приложения используем pooled подключение Neon (-pooler).
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: dashboard-server-secret
+                  key: DATABASE_URL
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dashboard-server-secret
+                  key: STRIPE_SECRET_KEY
+          # Стратегия проб для экономии лимита Neon Free Tier (scale-to-zero через 5 минут простоя):
+          # 1) startupProbe проверяет /health/ready (Neon + Valkey) ТОЛЬКО один раз при запуске пода,
+          #    после чего отключается навсегда.
+          # 2) readinessProbe и livenessProbe ходят в /health/live (только процесс NestJS, без запроса в БД),
+          #    чтобы не будить Neon каждые 10-20 секунд и давать ему засыпать при отсутствии пользователей.
+          startupProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 18
+          readinessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "384Mi"
+              cpu: "500m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dashboard-server
+  labels:
+    app: dashboard-server
+spec:
+  type: ClusterIP
+  selector:
+    app: dashboard-server
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000

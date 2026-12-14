@@ -1,0 +1,25 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: dashboard
+
+resources:
+  - ../../base
+  - ingress.yaml
+
+images:
+  - name: dashboard-server
+    newName: ghcr.io/aliaksandrsen/dashboard-server
+    newTag: latest
+  - name: dashboard-web
+    newName: ghcr.io/aliaksandrsen/dashboard-web
+    newTag: latest
+
+patches:
+  - target:
+      kind: ConfigMap
+      name: dashboard-server-config
+    patch: |-
+      - op: replace
+        path: /data/FRONTEND_URL
+        value: https://dashboard.example.com

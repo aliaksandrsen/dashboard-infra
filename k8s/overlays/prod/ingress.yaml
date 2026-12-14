@@ -1,0 +1,35 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dashboard-prod
+  # Для Варианта 2 (Let's Encrypt без Cloudflare) добавьте аннотацию:
+  # annotations:
+  #   cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - dashboard.example.com
+        - api.dashboard.example.com
+      secretName: cloudflare-origin-tls
+  rules:
+    - host: dashboard.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dashboard-web
+                port:
+                  number: 80
+    - host: api.dashboard.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dashboard-server
+                port:
+                  number: 3000

@@ -1,0 +1,102 @@
+---
+- name: Prepare base OS and swap on all nodes
+  hosts: all
+  become: true
+  tasks:
+    - name: Update apt cache and install curl
+      ansible.builtin.apt:
+        name:
+          - curl
+          - ca-certificates
+        update_cache: true
+
+    - name: Check if swapfile already exists
+      ansible.builtin.stat:
+        path: /swapfile
+      register: swapfile_stat
+
+    - name: Create 2G swapfile
+      ansible.builtin.command: fallocate -l 2G /swapfile
+      when: not swapfile_stat.stat.exists
+
+    - name: Set swapfile permissions
+      ansible.builtin.file:
+        path: /swapfile
+        mode: "0600"
+      when: not swapfile_stat.stat.exists
+
+    - name: Format swapfile
+      ansible.builtin.command: mkswap /swapfile
+      when: not swapfile_stat.stat.exists
+
+    - name: Enable swapfile
+      ansible.builtin.command: swapon /swapfile
+      when: not swapfile_stat.stat.exists
+
+    - name: Persist swapfile in fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+        state: present
+
+- name: Install k3s control-plane server
+  hosts: k3s_server
+  become: true
+  tasks:
+    - name: Check if k3s server is already installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_bin
+
+    - name: Install k3s server (with built-in Traefik Ingress enabled)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --node-ip={{ private_ip }} --advertise-address={{ private_ip }} --tls-san={{ ansible_host }}" sh -
+      args:
+        executable: /bin/bash
+      when: not k3s_bin.stat.exists
+
+    - name: Wait for k3s node-token
+      ansible.builtin.wait_for:
+        path: /var/lib/rancher/k3s/server/node-token
+        timeout: 120
+
+    - name: Read k3s node-token
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: k3s_node_token_raw
+
+    - name: Save cluster token fact
+      ansible.builtin.set_fact:
+        k3s_token: "{{ k3s_node_token_raw.content | b64decode | trim }}"
+
+    - name: Fetch kubeconfig to local machine
+      ansible.builtin.fetch:
+        src: /etc/rancher/k3s/k3s.yaml
+        dest: ../kubeconfig.yaml
+        flat: true
+
+    - name: Replace 127.0.0.1 with public IP in local kubeconfig.yaml
+      delegate_to: localhost
+      become: false
+      ansible.builtin.replace:
+        path: ../kubeconfig.yaml
+        regexp: "https://127\\.0\\.0\\.1:6443"
+        replace: "https://{{ ansible_host }}:6443"
+
+- name: Join k3s worker agents
+  hosts: k3s_agents
+  become: true
+  tasks:
+    - name: Check if k3s agent is already installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s-agent-uninstall.sh
+      register: k3s_agent_uninstall
+
+    - name: Install k3s agent and join server over private VPC
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -sfL https://get.k3s.io | K3S_URL="https://{{ hostvars[groups['k3s_server'][0]]['private_ip'] }}:6443" K3S_TOKEN="{{ hostvars[groups['k3s_server'][0]]['k3s_token'] }}" INSTALL_K3S_EXEC="agent --node-ip={{ private_ip }}" sh -
+      args:
+        executable: /bin/bash
+      when: not k3s_agent_uninstall.stat.exists

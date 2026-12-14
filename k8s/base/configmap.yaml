@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dashboard-server-config
+data:
+  NODE_ENV: "production"
+  PORT: "3000"
+  REDIS_HOST: "valkey"
+  REDIS_PORT: "6379"
+  REDIS_URL: "redis://valkey:6379"
+  STRIPE_SYNC_CRON: "5 00 * * *"
+  STRIPE_SYNC_TIMEZONE: "America/New_York"
+  FRONTEND_URL: "http://localhost:8080"
+  THROTTLE_TTL_MS: "60000"
+  THROTTLE_LIMIT: "100"
