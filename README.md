@@ -1,135 +1,137 @@
 # dashboard-infra
 
-Переносимая инфраструктура как код (IaC) для проекта **Dashboard** (`dashboard-web` + `dashboard-server`) на **2-нодовом кластере k3s**, с внешней БД **Neon PostgreSQL**, внутрикластерным кэшем **Valkey** и классическим **Traefik Ingress**.
+> **Language:** **English** | [Русский](README.ru.md)
+
+Portable Infrastructure as Code (IaC) for the **Dashboard** project (`dashboard-web` + `dashboard-server`) running on a **2-node k3s cluster**, using an external **Neon PostgreSQL** database, an in-cluster **Valkey** cache, and **Traefik Ingress**.
 
 ---
 
-## Архитектура
+## Architecture
 
-### Вариант 1 (по умолчанию): Traefik Ingress + Cloudflare Proxy + Origin Certificate (15 лет)
+### Option 1 (Default): Traefik Ingress + Cloudflare Proxy + Origin Certificate (15 years)
 
 ```text
-Пользователь
-    │
-    ▼
-Cloudflare (DNS + SSL + WAF + Edge-кэш статики)
-    │ (порт 443 в Firewall открыт ТОЛЬКО для IP Cloudflare)
-    ▼
-┌─────────────────────────── k3s (2 ноды) ───────────────────────────┐
-│  Traefik Ingress (встроен в k3s, TLS: Cloudflare Origin Cert)      │
-│    ├── dashboard.example.com     ──► dashboard-web (nginx, 2 pod)  │
+User
+  │
+  ▼
+Cloudflare (DNS + SSL + WAF + Edge Static Caching)
+  │ (Firewall port 443 open ONLY to Cloudflare IPs)
+  ▼
+┌─────────────────────────── k3s (2 nodes) ──────────────────────────┐
+│  Traefik Ingress (built into k3s, TLS: Cloudflare Origin Cert)     │
+│    ├── dashboard.example.com     ──► dashboard-web (nginx, 2 pods) │
 │    └── api.dashboard.example.com ──► dashboard-server (NestJS)     │
-│                                          ├──► valkey (кэш в k3s)   │
+│                                          ├──► valkey (in-cluster)  │
 │                                          └──► Neon PostgreSQL      │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-### Вариант 2 (альтернатива без Cloudflare): Traefik Ingress + Let's Encrypt (`cert-manager`)
+### Option 2 (Alternative without Cloudflare): Traefik Ingress + Let's Encrypt (`cert-manager`)
 
 ```text
-Пользователь ──► [порты 80/443 открыты всем] ──► Traefik Ingress (TLS: Let's Encrypt) ──► Поды
+User ──► [ports 80/443 open to all] ──► Traefik Ingress (TLS: Let's Encrypt) ──► Pods
 ```
 
-### Структура репозитория
+### Repository Structure
 
 ```text
 dashboard-infra/
 ├── terraform/
-│   └── digitalocean/     # Слой 1: 2 VPS, VPC 10.10.0.0/24, Firewall, автогенерация inventory.ini
-├── ansible/              # Слой 2: настройка Ubuntu + установка k3s server/agent + скачивание kubeconfig
-├── k8s/                  # Слой 3: Kustomize-манифесты Kubernetes
-│   ├── base/             #   общие ресурсы (dashboard-server, dashboard-web, valkey, ConfigMap)
+│   └── digitalocean/     # Layer 1: 2 VPS nodes, VPC 10.10.0.0/24, Firewall, auto-generated inventory.ini
+├── ansible/              # Layer 2: Ubuntu setup + k3s server/agent install + kubeconfig fetch
+├── k8s/                  # Layer 3: Kubernetes Kustomize manifests
+│   ├── base/             #   shared resources (dashboard-server, dashboard-web, valkey, ConfigMap)
 │   └── overlays/
-│       ├── local/        #   локальный 2-нодовый k3d на MacBook (Traefik Ingress на localhost:8080)
-│       └── prod/         #   облако (ghcr.io образы + Ingress dashboard-prod с TLS)
-└── scripts/              # local-up.sh и local-down.sh для быстрого локального запуска
+│       ├── local/        #   local 2-node k3d cluster on macOS (Traefik Ingress on localhost:8080)
+│       └── prod/         #   production (ghcr.io images + dashboard-prod Ingress with TLS)
+└── scripts/              # local-up.sh and local-down.sh for quick local startup
 ```
 
 ---
 
-## Стратегия экономии Neon Free Tier и настройка Kubernetes Probes
+## Neon Free Tier Optimization & Kubernetes Probes Strategy
 
-Рекомендуемые настройки проекта Neon (`<your-neon-project-id>`, Postgres 18):
-- **Compute size:** фиксированные **`0.25 CU`** (`autoscaling_limit_min_cu = 0.25`, `autoscaling_limit_max_cu = 0.25`) — на бесплатном тарифе (100 CU-hours/мес) это даёт **400 активных часов в месяц** вместо 50 часов при разгоне до 2 CU.
-- **Scale-to-zero:** `suspend_timeout_seconds = 0` (значение по умолчанию для Free — база засыпает через **5 минут** простоя).
-- **History retention:** `history_retention_seconds = 0` (история для Instant Restore отключена, чтобы не расходовать лимит хранилища).
+Recommended Neon project settings (`<your-neon-project-id>`, Postgres 18):
+- **Compute size:** fixed **`0.25 CU`** (`autoscaling_limit_min_cu = 0.25`, `autoscaling_limit_max_cu = 0.25`) — on the Free plan limit (100 CU-hours/month) this yields **400 active hours per month** instead of 50 hours when autoscaling up to 2 CU.
+- **Scale-to-zero:** `suspend_timeout_seconds = 0` (Free plan default — compute suspends automatically after **5 minutes** of inactivity).
+- **History retention:** `history_retention_seconds = 0` (Instant Restore history disabled to minimize storage consumption).
 
-### Почему пробы K8s настроены нестандартно (`startupProbe` vs `readinessProbe`)
+### Why Kubernetes Probes Are Configured Differently (`startupProbe` vs `readinessProbe`)
 
-В `dashboard-server` есть два health-эндпоинта (`src/health/health.controller.ts`):
-- `GET /health/ready` — делает реальный `pingCheck` в **Neon PostgreSQL** и **Valkey**.
-- `GET /health/live` — отвечает `{ status: "ok" }` из памяти **без обращения к БД**.
+`dashboard-server` exposes two health endpoints (`src/health/health.controller.ts`):
+- `GET /health/ready` — performs a real `pingCheck` against **Neon PostgreSQL** and **Valkey**.
+- `GET /health/live` — returns `{ status: "ok" }` from memory **without touching the database**.
 
-В стандартной схеме Kubernetes `readinessProbe` стучится в `/health/ready` каждые 10 секунд. Для Neon Free Tier это проблема: каждые 10 секунд сбрасывается 5-минутный таймер простоя, **база не засыпает никогда** и сжигает 400 часов за ~16.6 дней даже при нулевом трафике.
+In a standard Kubernetes setup, `readinessProbe` hits `/health/ready` every 10 seconds. With Neon Free Tier that causes a problem: every 10 seconds the 5-minute idle timer resets, **the database never goes to sleep**, and it burns all 400 hours in ~16.6 days even with zero user traffic.
 
-Поэтому в [`k8s/base/dashboard-server.yaml`](k8s/base/dashboard-server.yaml) используется схема:
+To avoid this, [`k8s/base/dashboard-server.yaml`](k8s/base/dashboard-server.yaml) uses the following probe split:
 
-| Проба | Эндпоинт | Как работает | Зачем |
+| Probe | Endpoint | Behavior | Purpose |
 |---|---|---|---|
-| `startupProbe` | `/health/ready` | Срабатывает **только при старте** нового пода (`periodSeconds: 5`, `failureThreshold: 18`), затем отключается навсегда | Гарантирует при деплое, что под действительно видит Neon и Valkey |
-| `readinessProbe` | `/health/live` | Каждые 10 сек проверяет процесс NestJS **без запросов в Neon** | Не будит базу и даёт ей засыпать через 5 минут простоя |
-| `livenessProbe` | `/health/live` | Каждые 20 сек проверяет, что Node.js не завис | Перезапускает зависший под без пробуждения БД |
+| `startupProbe` | `/health/ready` | Runs **only at pod startup** (`periodSeconds: 5`, `failureThreshold: 18`), then stops permanently | Ensures on deploy that the pod can actually reach Neon and Valkey |
+| `readinessProbe` | `/health/live` | Checks the NestJS process every 10s **without querying Neon** | Lets Neon suspend after 5 minutes of inactivity |
+| `livenessProbe` | `/health/live` | Checks every 20s that Node.js is responsive | Restarts a stuck pod without waking the database |
 
-### Разделение `DATABASE_URL` и `DATABASE_URL_UNPOOLED`
+### Splitting `DATABASE_URL` and `DATABASE_URL_UNPOOLED`
 
-Neon даёт две строки подключения:
-- **`DATABASE_URL`** (с суффиксом `-pooler`, через PgBouncer в режиме `transaction`) — используется основным контейнером `dashboard-server` для обычных HTTP-запросов.
-- **`DATABASE_URL_UNPOOLED`** (прямое подключение, без `-pooler`) — используется только в `initContainer` (`prisma-migrate`) для безопасного выполнения `prisma migrate deploy` (так как Prisma Migrate использует сессионные блокировки/prepared statements).
-
----
-
-## Важное ограничение при масштабировании `dashboard-server`
-
-Сейчас `replicas: 1` в [`k8s/base/dashboard-server.yaml`](k8s/base/dashboard-server.yaml).
-Внутри `dashboard-server` работает встроенный `@nestjs/schedule` cron (`STRIPE_SYNC_CRON`, по умолчанию раз в сутки в `00:05 America/New_York`). Если увеличить `replicas > 1`, эта задача будет выполняться одновременно на каждой реплике. Перед масштабированием API на 2+ реплики нужно либо добавить распределённый lock через Valkey, либо вынести синхронизацию в отдельный Kubernetes `CronJob`.
-
-*(При этом `dashboard-web` уже работает в `replicas: 2` с `podAntiAffinity`, распределяясь по обеим нодам кластера.)*
+Neon provides two connection strings:
+- **`DATABASE_URL`** (with `-pooler` suffix, routed through PgBouncer in `transaction` mode) — used by the main `dashboard-server` container for normal HTTP traffic.
+- **`DATABASE_URL_UNPOOLED`** (direct connection, without `-pooler`) — used only by the `prisma-migrate` `initContainer` to safely run `prisma migrate deploy` (since Prisma Migrate relies on session locks and prepared statements).
 
 ---
 
-## Быстрый старт локально на MacBook (`k3d` = 2-нодовый `k3s`)
+## Scaling Caveat for `dashboard-server`
 
-Предусловия: `docker`, `kubectl`, `k3d`, а также заполненный файл `../dashboard-server/.env` (с `DATABASE_URL` и `DATABASE_URL_UNPOOLED` от Neon).
+Currently `replicas: 1` in [`k8s/base/dashboard-server.yaml`](k8s/base/dashboard-server.yaml).
+`dashboard-server` runs an embedded `@nestjs/schedule` cron job (`STRIPE_SYNC_CRON`, daily at `00:05 America/New_York` by default). Increasing `replicas > 1` will execute that job simultaneously on every replica. Before scaling the API to 2+ replicas, either add a distributed lock via Valkey or extract the sync task into a Kubernetes `CronJob`.
+
+*(Meanwhile, `dashboard-web` already runs with `replicas: 2` and `podAntiAffinity`, spreading across both cluster nodes.)*
+
+---
+
+## Local Quickstart on macOS (`k3d` = 2-node `k3s`)
+
+Prerequisites: `docker`, `kubectl`, `k3d`, and a populated `../dashboard-server/.env` file (containing Neon `DATABASE_URL` and `DATABASE_URL_UNPOOLED`).
 
 ```bash
 ./scripts/local-up.sh
 ```
 
-Скрипт:
-1. Создаст 2-нодовый кластер `k3d` с именем `dashboard` (`1 server + 1 agent`) и пробросит порт `8080`.
-2. Соберёт Docker-образы `dashboard-server:local` и `dashboard-web:local` (`VITE_API_URL=http://api.localhost:8080`).
-3. Импортирует оба образа в `k3d`.
-4. Безопасно создаст Secret `dashboard-server-secret` из `../dashboard-server/.env` (без вывода значений).
-5. Накатит `kubectl apply -k k8s/overlays/local` и дождётся готовности всех подов.
+The script will:
+1. Create a 2-node `k3d` cluster named `dashboard` (`1 server + 1 agent`) exposing port `8080`.
+2. Build `dashboard-server:local` and `dashboard-web:local` (`VITE_API_URL=http://api.localhost:8080`).
+3. Import both images into `k3d`.
+4. Safely create `dashboard-server-secret` from `../dashboard-server/.env` (without printing secret values).
+5. Apply `kubectl apply -k k8s/overlays/local` and wait for all deployments to roll out.
 
-Проверка:
-- Фронтенд в браузере: `http://localhost:8080`
+Verification:
+- Frontend in browser: `http://localhost:8080`
 - API live: `http://api.localhost:8080/health/live`
 - API ready: `http://api.localhost:8080/health/ready`
-- Состояние кластера:
+- Cluster status:
   ```bash
   kubectl get nodes
   kubectl get pods -n dashboard -o wide
   ```
 
-Удаление локального кластера:
+Tear down the local cluster:
 ```bash
 ./scripts/local-down.sh
 ```
 
 ---
 
-## Репетиция Ansible на локальных Ubuntu VM (`Multipass`) — опционально
+## Rehearsing Ansible on Local Ubuntu VMs (`Multipass`) — Optional
 
-Если хочется до покупки облачных VPS отрепетировать именно работу **Ansible** на «чистых» Ubuntu-серверах (без VirtualBox, который плохо работает на Apple Silicon):
+If you want to rehearse **Ansible** against clean Ubuntu servers before provisioning cloud VPS instances (instead of VirtualBox, which performs poorly on Apple Silicon):
 
 ```bash
 brew install --cask multipass
 multipass launch 24.04 --name k3s-node-1 --cpus 2 --memory 2G --disk 15G
 multipass launch 24.04 --name k3s-node-2 --cpus 2 --memory 2G --disk 15G
-multipass list   # посмотреть локальные IP
+multipass list   # check local IPs
 ```
-Пропишите свой публичный SSH-ключ в `~/.ssh/authorized_keys` внутри обеих VM, скопируйте `ansible/inventory.example.ini` в `ansible/inventory.ini` с этими IP и пользователем `ubuntu`, после чего прогоните:
+Add your public SSH key to `~/.ssh/authorized_keys` inside both VMs, copy `ansible/inventory.example.ini` to `ansible/inventory.ini` with those IPs and `ansible_user=ubuntu`, then run:
 ```bash
 cd ansible
 ansible-playbook -i inventory.ini site.yml
@@ -137,74 +139,74 @@ ansible-playbook -i inventory.ini site.yml
 
 ---
 
-## Раскатка в облако и быстрый переезд между аккаунтами DigitalOcean
+## Cloud Deployment & Fast DigitalOcean Account Migration
 
-Весь переезд на новый аккаунт DigitalOcean (или новый кластер) занимает 5–10 минут:
+Re-deploying from scratch onto a new DigitalOcean account (or fresh cluster) takes 5–10 minutes:
 
-### 1. Слой 1 — Создать 2 VPS, VPC и Firewall (`Terraform`)
+### 1. Layer 1 — Provision 2 VPS Nodes, VPC, and Firewall (`Terraform`)
 ```bash
 cd terraform/digitalocean
 cp terraform.tfvars.example terraform.tfvars
-# Впишите в terraform.tfvars новый do_token (или export TF_VAR_do_token="...")
+# Put your new do_token in terraform.tfvars (or export TF_VAR_do_token="...")
 terraform init
 terraform apply
 ```
-Terraform автоматически создаст `ansible/inventory.ini` с публичными и приватными IP обоих дроплетов.
+Terraform automatically generates `ansible/inventory.ini` with the public and private IPs of both droplets.
 
-### 2. Слой 2 — Установить `k3s` на обе ноды (`Ansible`)
+### 2. Layer 2 — Install `k3s` on Both Nodes (`Ansible`)
 ```bash
 cd ../../ansible
 ansible-playbook -i inventory.ini site.yml
 ```
-Ansible установит `k3s server` (со встроенным Traefik Ingress), подключит `k3s agent` по приватной VPC-сети `10.10.0.0/24` и скачает готовый `kubeconfig.yaml` в корень `dashboard-infra`.
+Ansible installs `k3s server` (with built-in Traefik Ingress), joins `k3s agent` over the private VPC `10.10.0.0/24`, and downloads `kubeconfig.yaml` to the root of `dashboard-infra`.
 
-Проверка:
+Verify:
 ```bash
 export KUBECONFIG="$(pwd)/../kubeconfig.yaml"
 kubectl get nodes
 ```
 
-### 3. Слой 3 — Раскатить приложение (Вариант 1: Cloudflare Proxy + Origin Certificate)
+### 3. Layer 3 — Deploy the Application (Option 1: Cloudflare Proxy + Origin Certificate)
 
-1. В `k8s/overlays/prod/ingress.yaml` и `k8s/overlays/prod/kustomization.yaml` замените плейсхолдеры доменов `dashboard.example.com` / `api.dashboard.example.com` (и при необходимости `ghcr.io/...`).
-2. В панели Cloudflare (`SSL/TLS → Origin Server`) выпустите **15-летний Origin Certificate**, сохраните его локально в `origin.pem` и `origin.key` (файлы `*.pem` и `*.key` в `.gitignore`).
-3. Включите в Cloudflare режим **`SSL/TLS → Overview → Full (Strict)`**.
-4. В Cloudflare DNS добавьте две `A`-записи с включённым проксированием (оранжевое облачко) на публичный IP сервера (`k3s_server_public_ip` из `terraform output`):
+1. Update the domain placeholders `dashboard.example.com` / `api.dashboard.example.com` (and `ghcr.io/...` images if needed) in `k8s/overlays/prod/ingress.yaml` and `k8s/overlays/prod/kustomization.yaml`.
+2. In the Cloudflare dashboard (`SSL/TLS → Origin Server`), generate a **15-year Origin Certificate** and save it locally as `origin.pem` and `origin.key` (`*.pem` and `*.key` are ignored in `.gitignore`).
+3. Set Cloudflare **`SSL/TLS → Overview → Full (Strict)`**.
+4. In Cloudflare DNS, add two proxied `A` records (orange cloud enabled) pointing to the server public IP (`k3s_server_public_ip` from `terraform output`):
    - `dashboard` → `<k3s_server_public_ip>`
    - `api.dashboard` → `<k3s_server_public_ip>`
-5. Создайте секреты и примените манифесты:
+5. Create the secrets and apply the production overlay:
 
 ```bash
 kubectl apply -f k8s/base/namespace.yaml
 
-# Секрет приложения (Neon + Stripe)
+# Application secret (Neon + Stripe)
 kubectl -n dashboard create secret generic dashboard-server-secret \
   --from-literal=DATABASE_URL='...' \
   --from-literal=DATABASE_URL_UNPOOLED='...' \
   --from-literal=STRIPE_SECRET_KEY='...'
 
-# 15-летний Cloudflare Origin Certificate для Traefik Ingress
+# 15-year Cloudflare Origin Certificate for Traefik Ingress
 kubectl -n dashboard create secret tls cloudflare-origin-tls \
   --cert=origin.pem \
   --key=origin.key
 
-# Деплой кластера
+# Deploy the cluster manifests
 kubectl apply -k k8s/overlays/prod
 ```
 
 ---
 
-### Вариант 2 (альтернатива без Cloudflare): Traefik Ingress + Let's Encrypt (`cert-manager`)
+### Option 2 (Alternative without Cloudflare): Traefik Ingress + Let's Encrypt (`cert-manager`)
 
-Используйте этот вариант, если нужна полная независимость от прокси Cloudflare (или если основная аудитория находится в регионах с нестабильной работой Cloudflare):
+Use this option if you want zero dependency on Cloudflare Proxy (or if your audience is in regions with restricted Cloudflare connectivity):
 
-1. **Terraform Firewall (`terraform/digitalocean/main.tf`):** откройте порты `80` (нужен для HTTP-01 проверки Let's Encrypt) и `443` для всего интернета `["0.0.0.0/0", "::/0"]` вместо `local.cloudflare_ips`.
-2. **DNS:** направьте `A`-записи `dashboard.example.com` и `api.dashboard.example.com` напрямую на публичный IP сервера (без проксирования / серое облачко).
-3. **Установите `cert-manager` в кластер:**
+1. **Terraform Firewall (`terraform/digitalocean/main.tf`):** open ports `80` (required for Let's Encrypt HTTP-01 challenge) and `443` to `["0.0.0.0/0", "::/0"]` instead of `local.cloudflare_ips`.
+2. **DNS:** point `A` records for `dashboard.example.com` and `api.dashboard.example.com` directly to your server's public IP (DNS-only / gray cloud).
+3. **Install `cert-manager` in the cluster:**
    ```bash
    kubectl apply -f https://github.com/cert-manager/cert-manager/releases/latest/download/cert-manager.yaml
    ```
-4. **Создайте `ClusterIssuer` для Let's Encrypt** (`cluster-issuer.yaml`):
+4. **Create a Let's Encrypt `ClusterIssuer`** (`cluster-issuer.yaml`):
    ```yaml
    apiVersion: cert-manager.io/v1
    kind: ClusterIssuer
@@ -221,12 +223,12 @@ kubectl apply -k k8s/overlays/prod
              ingress:
                ingressClassName: traefik
    ```
-   Примените: `kubectl apply -f cluster-issuer.yaml`.
-5. **В `k8s/overlays/prod/ingress.yaml`:** раскомментируйте аннотацию `cert-manager.io/cluster-issuer: letsencrypt-prod` и уберите ручное создание `cloudflare-origin-tls` — `cert-manager` сам выпустит и будет продлевать TLS-сертификат в указанный `secretName`.
+   Apply it: `kubectl apply -f cluster-issuer.yaml`.
+5. **In `k8s/overlays/prod/ingress.yaml`:** uncomment the `cert-manager.io/cluster-issuer: letsencrypt-prod` annotation and skip manually creating `cloudflare-origin-tls` — `cert-manager` will automatically issue and renew the TLS certificate into the configured `secretName`.
 
 ---
 
-### Полное удаление облачной инфраструктуры
+### Full Cloud Teardown
 ```bash
 cd terraform/digitalocean
 terraform destroy
