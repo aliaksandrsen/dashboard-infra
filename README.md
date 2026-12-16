@@ -199,13 +199,22 @@ kubectl -n dashboard create secret tls cloudflare-origin-tls \
 kubectl apply -k k8s/overlays/prod
 ```
 
+6. *(Recommended)* Restrict port `443` on the nodes strictly to Cloudflare IP ranges (enabled by default with `cloudflare_only_https=true` in `ansible/inventory.ini`):
+   ```bash
+   cd ansible
+   ansible-playbook -i inventory.ini site.yml --tags cloudflare-firewall
+   ```
+
 ---
 
 ### Option 2 (Alternative without Cloudflare): Traefik Ingress + Let's Encrypt (`cert-manager`)
 
 Use this option if you want zero dependency on Cloudflare Proxy (or if your audience is in regions with restricted Cloudflare connectivity):
 
-1. **Firewall (`terraform/oracle/main.tf` / OCI Security List):** open ports `80` (required for Let's Encrypt HTTP-01 challenge) and `443` to `0.0.0.0/0`.
+1. **Firewall (`terraform/oracle/main.tf` / OCI Security List + Ansible):** open ports `80` (required for Let's Encrypt HTTP-01 challenge) and `443` to `0.0.0.0/0`. If you previously enabled the Cloudflare-only firewall, set `cloudflare_only_https=false` in `ansible/inventory.ini` and re-run:
+   ```bash
+   cd ansible && ansible-playbook -i inventory.ini site.yml --tags cloudflare-firewall
+   ```
 2. **DNS:** point `A` records for `dashboard.example.com` and `api.dashboard.example.com` directly to `k3s-server-1` public IP (DNS-only / gray cloud).
 3. **Install `cert-manager` in the cluster:**
    ```bash

@@ -199,13 +199,22 @@ kubectl -n dashboard create secret tls cloudflare-origin-tls \
 kubectl apply -k k8s/overlays/prod
 ```
 
+6. *(Рекомендуется)* Закройте порт `443` на нодах от всего интернета, оставив доступ только для IP Cloudflare (по умолчанию в `ansible/inventory.ini` уже стоит `cloudflare_only_https=true`):
+   ```bash
+   cd ansible
+   ansible-playbook -i inventory.ini site.yml --tags cloudflare-firewall
+   ```
+
 ---
 
 ### Вариант 2 (альтернатива без Cloudflare): Traefik Ingress + Let's Encrypt (`cert-manager`)
 
 Используйте этот вариант, если нужна полная независимость от прокси Cloudflare (или если основная аудитория находится в регионах с нестабильной работой Cloudflare):
 
-1. **Firewall (`terraform/oracle/main.tf` / OCI Security List):** откройте порты `80` (нужен для HTTP-01 проверки Let's Encrypt) и `443` для `0.0.0.0/0`.
+1. **Firewall (`terraform/oracle/main.tf` / OCI Security List + Ansible):** откройте порты `80` (нужен для HTTP-01 проверки Let's Encrypt) и `443` для `0.0.0.0/0`. Если ранее был включён фильтр только под Cloudflare, поменяйте в `ansible/inventory.ini` на `cloudflare_only_https=false` и перенакатите:
+   ```bash
+   cd ansible && ansible-playbook -i inventory.ini site.yml --tags cloudflare-firewall
+   ```
 2. **DNS:** направьте `A`-записи `dashboard.example.com` и `api.dashboard.example.com` напрямую на публичный IP `k3s-server-1` (без проксирования / серое облачко).
 3. **Установите `cert-manager` в кластер:**
    ```bash

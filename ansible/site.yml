@@ -61,7 +61,9 @@
           iptables -D FORWARD -j REJECT --reject-with icmp-host-prohibited
         fi
 
-        netfilter-persistent save
+        if [ ! -f /usr/local/bin/k3s ] && [ ! -f /usr/local/bin/k3s-agent-uninstall.sh ]; then
+          netfilter-persistent save
+        fi
       args:
         executable: /bin/bash
 
@@ -130,3 +132,92 @@
       args:
         executable: /bin/bash
       when: not k3s_agent_uninstall.stat.exists
+
+- name: Configure Cloudflare-only HTTPS firewall (port 443)
+  hosts: all
+  become: true
+  tags:
+    - cloudflare-firewall
+  vars:
+    cloudflare_ipv4:
+      - 173.245.48.0/20
+      - 103.21.244.0/22
+      - 103.22.200.0/22
+      - 103.31.4.0/22
+      - 141.101.64.0/18
+      - 108.162.192.0/18
+      - 190.93.240.0/20
+      - 188.114.96.0/20
+      - 197.234.240.0/22
+      - 198.41.128.0/17
+      - 162.158.0.0/15
+      - 104.16.0.0/13
+      - 104.24.0.0/14
+      - 172.64.0.0/13
+      - 131.0.72.0/22
+  tasks:
+    - name: Install Cloudflare-only port 443 script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cloudflare-only-443.sh
+        mode: "0755"
+        content: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          iptables -t raw -N CF_ONLY_443 2>/dev/null || true
+          iptables -t raw -F CF_ONLY_443
+
+          iptables -t raw -A CF_ONLY_443 -s 127.0.0.0/8 -j RETURN
+          iptables -t raw -A CF_ONLY_443 -s {{ vcn_cidr | default('10.0.0.0/24') }} -j RETURN
+          iptables -t raw -A CF_ONLY_443 -s 10.42.0.0/16 -j RETURN
+          iptables -t raw -A CF_ONLY_443 -s 10.43.0.0/16 -j RETURN
+          {% for cidr in cloudflare_ipv4 %}
+          iptables -t raw -A CF_ONLY_443 -s {{ cidr }} -j RETURN
+          {% endfor %}
+          iptables -t raw -A CF_ONLY_443 -j DROP
+
+          if ! iptables -t raw -C PREROUTING -m addrtype --dst-type LOCAL -p tcp --dport 443 -j CF_ONLY_443 2>/dev/null; then
+            iptables -t raw -I PREROUTING 1 -m addrtype --dst-type LOCAL -p tcp --dport 443 -j CF_ONLY_443
+          fi
+      when: cloudflare_only_https | default(true) | bool
+
+    - name: Install systemd service for Cloudflare-only port 443 firewall
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cloudflare-only-443.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Restrict incoming port 443 to Cloudflare IPs
+          After=network.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/sbin/cloudflare-only-443.sh
+
+          [Install]
+          WantedBy=multi-user.target
+      when: cloudflare_only_https | default(true) | bool
+
+    - name: Enable and run Cloudflare-only port 443 firewall service
+      ansible.builtin.systemd:
+        name: cloudflare-only-443.service
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      when: cloudflare_only_https | default(true) | bool
+
+    - name: Remove Cloudflare-only port 443 firewall if disabled
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl disable --now cloudflare-only-443.service 2>/dev/null || true
+        while iptables -t raw -C PREROUTING -m addrtype --dst-type LOCAL -p tcp --dport 443 -j CF_ONLY_443 2>/dev/null; do
+          iptables -t raw -D PREROUTING -m addrtype --dst-type LOCAL -p tcp --dport 443 -j CF_ONLY_443
+        done
+        iptables -t raw -F CF_ONLY_443 2>/dev/null || true
+        iptables -t raw -X CF_ONLY_443 2>/dev/null || true
+        rm -f /etc/systemd/system/cloudflare-only-443.service /usr/local/sbin/cloudflare-only-443.sh
+        systemctl daemon-reload
+      args:
+        executable: /bin/bash
+      when: not (cloudflare_only_https | default(true) | bool)

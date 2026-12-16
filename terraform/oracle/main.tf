@@ -173,5 +173,6 @@ resource "local_file" "ansible_inventory" {
     [all:vars]
     vcn_cidr=${local.vcn_cidr}
     k3s_low_memory=${var.instance_shape == "VM.Standard.E2.1.Micro" ? "true" : "false"}
+    cloudflare_only_https=true
   EOT
 }
